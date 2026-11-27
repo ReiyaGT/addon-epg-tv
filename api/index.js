@@ -48,10 +48,20 @@ try {
   console.error("streams.json tidak ditemukan / tidak valid:", e.message);
 }
 
+// Daftar stream yang lolos pengecekan (dibuat oleh: node check.js)
+// Kalau file tidak ada atau kosong, semua stream ditampilkan.
+let playable = null;
+try {
+  const p = require("../playable.json");
+  if (p && Array.isArray(p.ok) && p.ok.length) playable = new Set(p.ok);
+} catch (e) {
+  console.warn("playable.json tidak ada: semua stream ditampilkan");
+}
+
 // ===== 1. MANIFEST =====
 const manifest = {
   id: "community.epg.tv.id",
-  version: "1.3.0",
+  version: "1.4.0",
   name: "EPG TV Indonesia",
   description: "Katalog channel dari playlist M3U, jadwal acara dari EPG XMLTV",
   resources: ["catalog", "meta", "stream"],
@@ -274,6 +284,8 @@ function buildChannels(items) {
 
   for (const item of items) {
     if (!item.url || !/^https?:\/\//i.test(item.url)) continue;
+    if (playable && !playable.has(item.url)) continue; // stream mati (hasil check.js)
+
     const stream = m3uItemToStream(item);
     if (HIDE_HTTP && isHttp(stream)) continue;
     if (HIDE_HEADER_STREAMS && needsHeaders(stream)) continue;
