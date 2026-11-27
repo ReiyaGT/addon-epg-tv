@@ -1,7 +1,7 @@
 {
   "functions": {
     "api/index.js": {
-      "includeFiles": "{playlist.m3u,streams.json,playable.json}"
+      "includeFiles": "{streams.json,playable.json}"
     }
   },
   "rewrites": [
