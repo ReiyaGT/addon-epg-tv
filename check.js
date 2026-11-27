@@ -1,8 +1,14 @@
-// Cek stream mana yang hidup. Jalankan: node check.js [lokasi-playlist.m3u]
+// Cek stream mana yang hidup.
+// Jalankan: node check.js                (ambil dari iptv-org)
+//           node check.js file.m3u       (dari file lokal)
+//           node check.js https://...    (dari URL lain)
 const fs = require("fs");
 const path = require("path");
 
-const INPUT = process.argv[2] || path.join(__dirname, "playlist.m3u");
+const DEFAULT_SOURCE =
+  process.env.M3U_URL ||
+  "https://raw.githubusercontent.com/iptv-org/iptv/master/streams/id.m3u";
+const SOURCE = process.argv[2] || DEFAULT_SOURCE;
 const OUTPUT = path.join(__dirname, "playable.json");
 const CONCURRENCY = 15;
 const TIMEOUT_MS = 8000;
@@ -111,7 +117,7 @@ async function checkHls(baseUrl, body, headers, depth) {
   return r.ok && r.buf.length > 0;
 }
 
-async function checkUrl(url, headers) {
+async function checkUrlOnce(url, headers) {
   try {
     const head = await readHead(url, headers, 65536);
     if (!head.ok) return false;
@@ -125,6 +131,12 @@ async function checkUrl(url, headers) {
   } catch (e) {
     return false;
   }
+}
+
+// dicoba dua kali supaya gangguan sesaat tidak langsung dianggap mati
+async function checkUrl(url, headers) {
+  if (await checkUrlOnce(url, headers)) return true;
+  return checkUrlOnce(url, headers);
 }
 
 async function pool(items, worker, n) {
@@ -141,12 +153,21 @@ async function pool(items, worker, n) {
   return out;
 }
 
+async function loadSource() {
+  if (/^https?:\/\//i.test(SOURCE)) {
+    const res = await fetch(SOURCE, { headers: { "User-Agent": DEFAULT_UA } });
+    if (!res.ok) throw new Error(`HTTP ${res.status} untuk ${SOURCE}`);
+    return res.text();
+  }
+  return fs.readFileSync(SOURCE, "utf8");
+}
+
 (async () => {
   let content;
   try {
-    content = fs.readFileSync(INPUT, "utf8");
+    content = await loadSource();
   } catch (e) {
-    console.error(`Tidak bisa membaca ${INPUT}: ${e.message}`);
+    console.error(`Tidak bisa membaca ${SOURCE}: ${e.message}`);
     process.exit(1);
   }
 
@@ -159,7 +180,7 @@ async function pool(items, worker, n) {
   const items = all.filter((it) => !seen.has(it.url) && seen.add(it.url));
 
   console.log(
-    `Mengecek ${items.length} stream (maks ${CONCURRENCY} sekaligus)...\n`,
+    `Mengecek ${items.length} stream dari ${SOURCE} (maks ${CONCURRENCY} sekaligus)...\n`,
   );
 
   let done = 0;
@@ -179,6 +200,16 @@ async function pool(items, worker, n) {
   const ok = items.filter((_, i) => results[i]).map((it) => it.url);
   const dead = items.filter((_, i) => !results[i]).map((it) => it.url);
 
+  console.log(`\nSelesai: ${ok.length} hidup, ${dead.length} mati.`);
+
+  // Jangan timpa hasil lama kalau semuanya gagal (biasanya masalah koneksi, bukan link mati semua)
+  if (ok.length === 0) {
+    console.error(
+      "Tidak ada stream yang hidup. Cek koneksi internetmu. playable.json TIDAK diubah.",
+    );
+    process.exit(1);
+  }
+
   fs.writeFileSync(
     OUTPUT,
     JSON.stringify(
@@ -187,13 +218,5 @@ async function pool(items, worker, n) {
       2,
     ),
   );
-
-  console.log(`\nSelesai: ${ok.length} hidup, ${dead.length} mati.`);
   console.log(`Hasil disimpan di ${OUTPUT}`);
-
-  if (ok.length === 0) {
-    console.log(
-      "\nPERHATIAN: tidak ada stream yang hidup. Cek koneksi internetmu, lalu jalankan lagi.",
-    );
-  }
 })();
