@@ -1,0 +1,9 @@
+{
+  "Contoh1.id": [
+    { "title": "Server utama", "url": "https://contoh.com/live/channel1/index.m3u8" }
+  ],
+  "Contoh2.id": [
+    { "title": "Server utama", "url": "https://contoh.com/live/channel2/index.m3u8" },
+    { "title": "Cadangan", "url": "https://contoh2.com/live/channel2.m3u8" }
+  ]
+}
