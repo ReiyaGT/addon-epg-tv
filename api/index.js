@@ -10,6 +10,8 @@ const CACHE_MS = 60 * 60 * 1000; // cache 1 jam
 const PAGE_SIZE = 100;
 const MAX_STREAMS_PER_CHANNEL = 5;
 const ONLY_WITH_STREAM = true; // true = katalog hanya berisi channel yang punya stream
+const ONLY_HTTPS = process.env.ONLY_HTTPS !== "false"; // true = buang stream http:// (sering diblokir Android)
+const ALLOW_HEADER_STREAMS = process.env.ALLOW_HEADER_STREAMS === "true"; // false = buang stream yang butuh Referer/User-Agent
 const TIMEZONE = "Asia/Jakarta";
 const ID_PREFIX = "epg:";
 const UA = "Mozilla/5.0 (compatible; personal-stremio-addon)";
@@ -25,7 +27,7 @@ try {
 // ===== 1. MANIFEST =====
 const manifest = {
   id: "community.epg.tv.id",
-  version: "1.1.0",
+  version: "1.2.0",
   name: "EPG TV Indonesia",
   description:
     "Katalog channel dan jadwal acara dari EPG XMLTV, stream dari playlist M3U",
@@ -88,17 +90,21 @@ const fmtTime = (d) =>
 const safeId = (rawId) =>
   ID_PREFIX + String(rawId).replace(/[^a-zA-Z0-9._-]/g, "_");
 
-// normalisasi tvg-id: "TransTV.id@SD" -> "transtv.id"
-const normId = (s) =>
-  String(s || "")
-    .split("@")[0]
-    .trim()
-    .toLowerCase();
+// Kunci tvg-id untuk pencocokan EPG.
+// "TransTV.id@HD"  -> "transtv.id"  (akhiran kualitas diabaikan)
+// "TVRI.id@Aceh"   -> null          (feed regional, dicocokkan lewat nama saja)
+function tvgKey(id) {
+  const [base, feed] = String(id || "").split("@");
+  if (feed && !/^(sd|hd|fhd|uhd|4k)$/i.test(feed.trim())) return null;
+  const key = base.trim().toLowerCase();
+  return key || null;
+}
 
-// normalisasi nama: "Trans TV HD (720p) [Geo-blocked]" -> "transtv"
+// "ID - Trans TV HD (720p) [Geo-blocked]" -> "transtv"
 const normName = (s) =>
   String(s || "")
     .toLowerCase()
+    .replace(/^id\s*-\s*/, "")
     .replace(/\(.*?\)|\[.*?\]/g, "")
     .replace(/\bhd\b|\bfhd\b|\buhd\b|\bsd\b/g, "")
     .replace(/[^a-z0-9]/g, "");
@@ -155,6 +161,9 @@ function m3uItemToStream(item) {
   return stream;
 }
 
+const isHttp = (s) => /^http:\/\//i.test(s.url);
+const needsHeaders = (s) => !!(s.behaviorHints && s.behaviorHints.proxyHeaders);
+
 // ===== 4. LOAD + CACHE DATA =====
 let cache = { at: 0, data: null, loading: null };
 
@@ -208,22 +217,24 @@ async function loadEpgChannels() {
 async function loadM3uIndex() {
   const byId = new Map();
   const byName = new Map();
+
+  const add = (map, key, stream) => {
+    if (!key) return;
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(stream);
+  };
+
   try {
     const items = parseM3u(await fetchText(M3U_URL));
     for (const item of items) {
       if (!item.url || !/^https?:\/\//i.test(item.url)) continue;
       const stream = m3uItemToStream(item);
 
-      const idKey = normId(item.attrs["tvg-id"]);
-      if (idKey) {
-        if (!byId.has(idKey)) byId.set(idKey, []);
-        byId.get(idKey).push(stream);
-      }
-      const nameKey = normName(item.title || item.attrs["tvg-name"]);
-      if (nameKey) {
-        if (!byName.has(nameKey)) byName.set(nameKey, []);
-        byName.get(nameKey).push(stream);
-      }
+      if (ONLY_HTTPS && isHttp(stream)) continue;
+      if (!ALLOW_HEADER_STREAMS && needsHeaders(stream)) continue;
+
+      add(byId, tvgKey(item.attrs["tvg-id"]), stream);
+      add(byName, normName(item.title || item.attrs["tvg-name"]), stream);
     }
   } catch (err) {
     // M3U gagal: lanjut tanpa stream playlist (stream manual tetap jalan)
@@ -249,12 +260,17 @@ async function loadData() {
         ? manualStreams[ch.rawId]
         : [];
       const fromM3u =
-        m3u.byId.get(normId(ch.rawId)) ||
+        m3u.byId.get(ch.rawId.toLowerCase()) ||
         m3u.byName.get(normName(ch.name)) ||
         [];
 
+      // stream tanpa header + https didahulukan
+      const sortedM3u = [...fromM3u].sort(
+        (a, b) => needsHeaders(a) - needsHeaders(b) || isHttp(a) - isHttp(b),
+      );
+
       const seen = new Set();
-      ch.streams = [...manual, ...fromM3u]
+      ch.streams = [...manual, ...sortedM3u]
         .filter((s) => s && s.url && !seen.has(s.url) && seen.add(s.url))
         .slice(0, MAX_STREAMS_PER_CHANNEL)
         .map((s) => ({ ...s, title: s.title || "Stream" }));
