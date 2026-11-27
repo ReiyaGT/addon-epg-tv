@@ -1,3 +1,5 @@
+const fs = require("fs");
+const path = require("path");
 const express = require("express");
 const { XMLParser } = require("fast-xml-parser");
 const { addonBuilder, getRouter } = require("stremio-addon-sdk");
@@ -6,15 +8,37 @@ const { addonBuilder, getRouter } = require("stremio-addon-sdk");
 const EPG_URL = process.env.EPG_URL || "https://iptv-epg.org/files/epg-id.xml";
 const M3U_URL =
   process.env.M3U_URL || "https://iptv-org.github.io/iptv/countries/id.m3u";
-const CACHE_MS = 60 * 60 * 1000; // cache 1 jam
+const PLAYLIST_FILE = path.join(__dirname, "..", "playlist.m3u"); // dipakai kalau ada, kalau tidak ambil dari M3U_URL
+const CACHE_MS = 60 * 60 * 1000; // cache normal 1 jam
+const RETRY_MS = 2 * 60 * 1000; // kalau ada yang gagal dimuat, coba lagi 2 menit
+const EPG_TIMEOUT_MS = 6000;
 const PAGE_SIZE = 100;
-const MAX_STREAMS_PER_CHANNEL = 5;
-const ONLY_WITH_STREAM = true; // true = katalog hanya berisi channel yang punya stream
-const ONLY_HTTPS = process.env.ONLY_HTTPS !== "false"; // true = buang stream http:// (sering diblokir Android)
-const ALLOW_HEADER_STREAMS = process.env.ALLOW_HEADER_STREAMS === "true"; // false = buang stream yang butuh Referer/User-Agent
+const MAX_STREAMS_PER_CHANNEL = 8;
+const HIDE_HTTP = process.env.HIDE_HTTP === "true"; // true = sembunyikan stream http://
+const HIDE_HEADER_STREAMS = process.env.HIDE_HEADER_STREAMS === "true"; // true = sembunyikan stream yang butuh Referer/User-Agent
 const TIMEZONE = "Asia/Jakarta";
 const ID_PREFIX = "epg:";
 const UA = "Mozilla/5.0 (compatible; personal-stremio-addon)";
+
+const GENRES = [
+  "News",
+  "General",
+  "Religious",
+  "Kids",
+  "Entertainment",
+  "Lifestyle",
+  "Movies",
+  "Sports",
+  "Music",
+  "Education",
+  "Culture",
+  "Cooking",
+  "Business",
+  "Family",
+  "Legislative",
+  "Interactive",
+  "Lainnya",
+];
 
 // Stream manual (opsional): { "ChannelId.id": [{ "title": "...", "url": "..." }] }
 let manualStreams = {};
@@ -27,10 +51,9 @@ try {
 // ===== 1. MANIFEST =====
 const manifest = {
   id: "community.epg.tv.id",
-  version: "1.2.0",
+  version: "1.3.0",
   name: "EPG TV Indonesia",
-  description:
-    "Katalog channel dan jadwal acara dari EPG XMLTV, stream dari playlist M3U",
+  description: "Katalog channel dari playlist M3U, jadwal acara dari EPG XMLTV",
   resources: ["catalog", "meta", "stream"],
   types: ["tv"],
   idPrefixes: [ID_PREFIX],
@@ -38,8 +61,9 @@ const manifest = {
     {
       type: "tv",
       id: "epg-id",
-      name: "Channel TV (EPG)",
+      name: "Channel TV",
       extra: [
+        { name: "genre", options: GENRES, isRequired: false },
         { name: "search", isRequired: false },
         { name: "skip", isRequired: false },
       ],
@@ -87,12 +111,12 @@ const fmtTime = (d) =>
     hour12: false,
   });
 
-const safeId = (rawId) =>
-  ID_PREFIX + String(rawId).replace(/[^a-zA-Z0-9._-]/g, "_");
+const safeId = (key) =>
+  ID_PREFIX + String(key).replace(/[^a-zA-Z0-9._-]/g, "_");
 
-// Kunci tvg-id untuk pencocokan EPG.
-// "TransTV.id@HD"  -> "transtv.id"  (akhiran kualitas diabaikan)
-// "TVRI.id@Aceh"   -> null          (feed regional, dicocokkan lewat nama saja)
+// Kunci tvg-id untuk mencocokkan EPG / stream manual.
+// "TransTV.id@HD" -> "transtv.id" (akhiran kualitas diabaikan)
+// "TVRI.id@Aceh"  -> null         (feed regional, dicocokkan lewat nama saja)
 function tvgKey(id) {
   const [base, feed] = String(id || "").split("@");
   if (feed && !/^(sd|hd|fhd|uhd|4k)$/i.test(feed.trim())) return null;
@@ -108,6 +132,20 @@ const normName = (s) =>
     .replace(/\(.*?\)|\[.*?\]/g, "")
     .replace(/\bhd\b|\bfhd\b|\buhd\b|\bsd\b/g, "")
     .replace(/[^a-z0-9]/g, "");
+
+// "Trans TV HD (720p) [Geo-blocked]" -> "Trans TV HD"
+const cleanTitle = (s) =>
+  String(s || "")
+    .replace(/\(\d{3,4}[pi]\)/g, "")
+    .replace(/\[[^\]]*\]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+const parseGenres = (g) =>
+  String(g || "")
+    .split(";")
+    .map((x) => x.trim())
+    .filter(Boolean);
 
 // ===== 3. PARSER M3U =====
 function parseM3u(content) {
@@ -145,14 +183,27 @@ function parseM3u(content) {
   return items;
 }
 
+const isHttp = (s) => /^http:\/\//i.test(s.url);
+const needsHeaders = (s) => !!(s.behaviorHints && s.behaviorHints.proxyHeaders);
+
 function m3uItemToStream(item) {
-  const quality = (item.title.match(/\((\d{3,4}p)\)/) || [])[1];
+  const quality = (item.title.match(/\((\d{3,4}[pi])\)/) || [])[1];
   const label = (item.title.match(/\[([^\]]+)\]/) || [])[1];
+  const hasHeaders = Object.keys(item.headers).length > 0;
+  const http = /^http:\/\//i.test(item.url);
+
   const title =
-    [quality, label ? `[${label}]` : ""].filter(Boolean).join(" ") || "Stream";
+    [
+      quality,
+      label ? `[${label}]` : "",
+      http ? "[http]" : "",
+      hasHeaders ? "[header]" : "",
+    ]
+      .filter(Boolean)
+      .join(" ") || "Stream";
 
   const stream = { title, url: item.url };
-  if (Object.keys(item.headers).length) {
+  if (hasHeaders) {
     stream.behaviorHints = {
       notWebReady: true,
       proxyHeaders: { request: item.headers },
@@ -161,21 +212,26 @@ function m3uItemToStream(item) {
   return stream;
 }
 
-const isHttp = (s) => /^http:\/\//i.test(s.url);
-const needsHeaders = (s) => !!(s.behaviorHints && s.behaviorHints.proxyHeaders);
-
-// ===== 4. LOAD + CACHE DATA =====
-let cache = { at: 0, data: null, loading: null };
-
-async function fetchText(url) {
-  const res = await fetch(url, { headers: { "User-Agent": UA } });
+// ===== 4. LOAD DATA =====
+async function fetchText(url, timeoutMs) {
+  const opts = { headers: { "User-Agent": UA } };
+  if (timeoutMs) opts.signal = AbortSignal.timeout(timeoutMs);
+  const res = await fetch(url, opts);
   if (!res.ok) throw new Error(`HTTP ${res.status} untuk ${url}`);
   return res.text();
 }
 
+async function loadPlaylistText() {
+  try {
+    return fs.readFileSync(PLAYLIST_FILE, "utf8");
+  } catch (e) {
+    return fetchText(M3U_URL, 8000);
+  }
+}
+
 async function loadEpgChannels() {
   const now = Date.now();
-  const xml = await fetchText(EPG_URL);
+  const xml = await fetchText(EPG_URL, EPG_TIMEOUT_MS);
   const tv = xmlParser.parse(xml).tv || {};
 
   const channels = new Map();
@@ -185,11 +241,9 @@ async function loadEpgChannels() {
     const icon = toArray(c.icon)[0];
     channels.set(rawId, {
       rawId,
-      id: safeId(rawId),
       name: text(c["display-name"]) || rawId,
       logo: icon && icon["@_src"] ? icon["@_src"] : undefined,
       programmes: [],
-      streams: [],
     });
   }
 
@@ -214,71 +268,140 @@ async function loadEpgChannels() {
   return [...channels.values()];
 }
 
-async function loadM3uIndex() {
-  const byId = new Map();
-  const byName = new Map();
+// Kelompokkan entri playlist menjadi channel unik
+function buildChannels(items) {
+  const map = new Map();
 
-  const add = (map, key, stream) => {
-    if (!key) return;
-    if (!map.has(key)) map.set(key, []);
-    map.get(key).push(stream);
-  };
+  for (const item of items) {
+    if (!item.url || !/^https?:\/\//i.test(item.url)) continue;
+    const stream = m3uItemToStream(item);
+    if (HIDE_HTTP && isHttp(stream)) continue;
+    if (HIDE_HEADER_STREAMS && needsHeaders(stream)) continue;
 
-  try {
-    const items = parseM3u(await fetchText(M3U_URL));
-    for (const item of items) {
-      if (!item.url || !/^https?:\/\//i.test(item.url)) continue;
-      const stream = m3uItemToStream(item);
+    const tvgId = (item.attrs["tvg-id"] || "").trim();
+    const name = cleanTitle(item.title) || tvgId;
+    const key = tvgId || "name:" + normName(name);
+    if (!key || key === "name:") continue;
 
-      if (ONLY_HTTPS && isHttp(stream)) continue;
-      if (!ALLOW_HEADER_STREAMS && needsHeaders(stream)) continue;
-
-      add(byId, tvgKey(item.attrs["tvg-id"]), stream);
-      add(byName, normName(item.title || item.attrs["tvg-name"]), stream);
+    let ch = map.get(key);
+    if (!ch) {
+      ch = {
+        key,
+        rawId: tvgId,
+        baseKey: tvgKey(tvgId),
+        id: safeId(key),
+        name,
+        logo: item.attrs["tvg-logo"] || undefined,
+        genres: parseGenres(item.attrs["group-title"]),
+        programmes: [],
+        streams: [],
+      };
+      map.set(key, ch);
     }
-  } catch (err) {
-    // M3U gagal: lanjut tanpa stream playlist (stream manual tetap jalan)
-    console.error("Gagal memuat M3U:", err.message);
+    if (!ch.logo && item.attrs["tvg-logo"]) ch.logo = item.attrs["tvg-logo"];
+    if (!ch.genres.length) ch.genres = parseGenres(item.attrs["group-title"]);
+    ch.streams.push(stream);
   }
-  return { byId, byName };
+
+  // stream https tanpa header didahulukan
+  for (const ch of map.values()) {
+    ch.streams.sort(
+      (a, b) => needsHeaders(a) - needsHeaders(b) || isHttp(a) - isHttp(b),
+    );
+  }
+  return [...map.values()];
 }
+
+function attachEpg(channels, epgChannels) {
+  const epgById = new Map();
+  const epgByName = new Map();
+  for (const e of epgChannels) {
+    epgById.set(e.rawId.toLowerCase(), e);
+    const n = normName(e.name);
+    if (n && !epgByName.has(n)) epgByName.set(n, e);
+  }
+
+  for (const ch of channels) {
+    const e =
+      (ch.baseKey && epgById.get(ch.baseKey)) ||
+      epgByName.get(normName(ch.name));
+    if (e) {
+      ch.programmes = e.programmes;
+      if (!ch.logo && e.logo) ch.logo = e.logo;
+    }
+  }
+  return epgById;
+}
+
+function mergeManual(channels, epgById) {
+  for (const [key, list] of Object.entries(manualStreams)) {
+    if (!Array.isArray(list) || !list.length) continue;
+    const k = key.toLowerCase();
+    let ch = channels.find((c) => c.rawId === key || c.baseKey === k);
+
+    if (!ch) {
+      const e = epgById.get(k);
+      ch = {
+        key,
+        rawId: key,
+        baseKey: k,
+        id: safeId(key),
+        name: e ? e.name : key,
+        logo: e ? e.logo : undefined,
+        genres: [],
+        programmes: e ? e.programmes : [],
+        streams: [],
+      };
+      channels.push(ch);
+    }
+    const manual = list
+      .filter((s) => s && s.url)
+      .map((s) => ({ title: s.title || "Stream", url: s.url }));
+    ch.streams = [...manual, ...ch.streams];
+  }
+
+  for (const ch of channels) {
+    const seen = new Set();
+    ch.streams = ch.streams
+      .filter((s) => !seen.has(s.url) && seen.add(s.url))
+      .slice(0, MAX_STREAMS_PER_CHANNEL);
+  }
+}
+
+let cache = { at: 0, ttl: CACHE_MS, data: null, loading: null };
 
 async function loadData() {
   const now = Date.now();
-  if (cache.data && now - cache.at < CACHE_MS) return cache.data;
+  if (cache.data && now - cache.at < cache.ttl) return cache.data;
   if (cache.loading) return cache.loading;
 
   cache.loading = (async () => {
-    const [channels, m3u] = await Promise.all([
-      loadEpgChannels(),
-      loadM3uIndex(),
+    let failed = false;
+    const [playlistText, epgChannels] = await Promise.all([
+      loadPlaylistText().catch((e) => {
+        failed = true;
+        console.error("Gagal memuat playlist:", e.message);
+        return "";
+      }),
+      loadEpgChannels().catch((e) => {
+        failed = true;
+        console.error("Gagal memuat EPG:", e.message);
+        return [];
+      }),
     ]);
 
-    const byId = new Map();
-    for (const ch of channels) {
-      const manual = Array.isArray(manualStreams[ch.rawId])
-        ? manualStreams[ch.rawId]
-        : [];
-      const fromM3u =
-        m3u.byId.get(ch.rawId.toLowerCase()) ||
-        m3u.byName.get(normName(ch.name)) ||
-        [];
+    const channels = buildChannels(parseM3u(playlistText));
+    const epgById = attachEpg(channels, epgChannels);
+    mergeManual(channels, epgById);
+    channels.sort((a, b) => a.name.localeCompare(b.name, "id"));
 
-      // stream tanpa header + https didahulukan
-      const sortedM3u = [...fromM3u].sort(
-        (a, b) => needsHeaders(a) - needsHeaders(b) || isHttp(a) - isHttp(b),
-      );
-
-      const seen = new Set();
-      ch.streams = [...manual, ...sortedM3u]
-        .filter((s) => s && s.url && !seen.has(s.url) && seen.add(s.url))
-        .slice(0, MAX_STREAMS_PER_CHANNEL)
-        .map((s) => ({ ...s, title: s.title || "Stream" }));
-
-      byId.set(ch.id, ch);
-    }
-
-    cache = { at: Date.now(), data: { channels, byId }, loading: null };
+    const byId = new Map(channels.map((c) => [c.id, c]));
+    cache = {
+      at: Date.now(),
+      ttl: failed ? RETRY_MS : CACHE_MS,
+      data: { channels, byId },
+      loading: null,
+    };
     return cache.data;
   })();
 
@@ -312,7 +435,7 @@ function buildDescription(ch) {
     lines.push(current.title);
     if (current.desc) lines.push(current.desc);
   } else {
-    lines.push("Tidak ada data program saat ini.");
+    lines.push("Jadwal acara tidak tersedia untuk channel ini.");
   }
   if (next.length) {
     lines.push("");
@@ -331,6 +454,7 @@ function toPreview(ch) {
     poster: ch.logo,
     logo: ch.logo,
     posterShape: "square",
+    genres: ch.genres.length ? ch.genres : undefined,
     description: current ? `Sedang tayang: ${current.title}` : undefined,
   };
 }
@@ -344,7 +468,14 @@ builder.defineCatalogHandler(async ({ type, id, extra }) => {
   const { channels } = await loadData();
   let list = channels;
 
-  if (ONLY_WITH_STREAM) list = list.filter((c) => c.streams.length > 0);
+  if (extra && extra.genre) {
+    const g = extra.genre.toLowerCase();
+    list = list.filter((c) =>
+      g === "lainnya"
+        ? c.genres.length === 0
+        : c.genres.some((x) => x.toLowerCase() === g),
+    );
+  }
 
   if (extra && extra.search) {
     const q = extra.search.toLowerCase();
@@ -373,6 +504,7 @@ builder.defineMetaHandler(async ({ type, id }) => {
       poster: ch.logo,
       logo: ch.logo,
       posterShape: "square",
+      genres: ch.genres.length ? ch.genres : undefined,
       description: buildDescription(ch),
     },
     cacheMaxAge: 300,
